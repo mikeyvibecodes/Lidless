@@ -125,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let menu = NSMenu()
     var batteryTimer: Timer?
     var note: String?            // why Lidless last turned itself off
+    var resumeWhenMonitorAppears = false   // at login the monitor can show up a moment late
 
     let defaults = UserDefaults.standard
     /// Whether Lidless is keeping the Mac awake right now.
@@ -157,9 +158,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try? SMAppService.mainApp.register()
             defaults.set(true, forKey: "setupDone")
             welcome()
-        } else if wantsOn && rememberOn && hasExternalMonitor && setSleepDisabled(true) {
-            isOn = true
-            startBatteryWatch()
+        } else if wantsOn && rememberOn {
+            if hasExternalMonitor { resume() } else {
+                // The setting survives a crash or power loss: don't stay awake while waiting.
+                if sleepIsDisabled() { _ = setSleepDisabled(false) }
+                resumeWhenMonitorAppears = true
+            }
         }
     }
 
@@ -188,11 +192,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: on / off
 
+    /// Turns back on after a restart, quietly (no alerts).
+    func resume() {
+        resumeWhenMonitorAppears = false
+        guard !batteryTooLow, setSleepDisabled(true) else { return }
+        isOn = true
+        startBatteryWatch()
+    }
+
+    var batteryTooLow: Bool { battery().map { $0.onBattery && $0.percent <= batteryLimit } ?? false }
+
     @objc func toggle() { isOn ? turnOff(nil) : turnOn() }
 
     func turnOn() {
         guard hasExternalMonitor else {
             info("Connect your monitor first", "Lidless only works while an external monitor is connected.")
+            return
+        }
+        if batteryTooLow, let b = battery() {
+            info("Battery too low", "Your battery is at \(b.percent)%. Lidless turns off at \(batteryLimit)% so your Mac doesn't run flat. Plug in, or lower the limit in the menu.")
             return
         }
         if !setSleepDisabled(true) {
@@ -209,6 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// `reason` is set when Lidless turns itself off; it's shown in the menu.
     func turnOff(_ reason: String?) {
+        resumeWhenMonitorAppears = false
         _ = setSleepDisabled(false)
         isOn = false
         if reason == nil { wantsOn = false }   // user's choice; safety stops keep the wish for next time
@@ -232,6 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func screensChanged() {
+        if resumeWhenMonitorAppears, hasExternalMonitor { resume() }
         guard isOn, !hasExternalMonitor else { return }
         // Screens can blink off for a moment while waking up, so wait before deciding.
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
@@ -250,7 +270,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let power = b.map { $0.onBattery ? "battery \($0.percent)%" : "charging" }
 
         let status: String
-        if isOn { status = "On — you can close the lid" + (power.map { " · \($0)" } ?? "") }
+        if resumeWhenMonitorAppears && !isOn { status = "Waiting for your monitor (turns on when it's connected)" }
+        else if isOn { status = "On — you can close the lid" + (power.map { " · \($0)" } ?? "") }
         else if let note { status = "Off — turned off because \(note)" }
         else if !hasExternalMonitor { status = "Off — connect a monitor to use it" }
         else { status = "Off" }
